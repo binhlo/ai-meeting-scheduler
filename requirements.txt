@@ -1,0 +1,9 @@
+langgraph
+langgraph-checkpoint-sqlite
+langchain-google-genai
+ortools
+pydantic
+streamlit
+streamlit-calendar
+python-dotenv
+pytest
