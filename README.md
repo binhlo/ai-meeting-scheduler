@@ -69,9 +69,9 @@ flowchart TD
 1. **Visual HITL trực tiếp trên bảng lịch & Mở rộng lịch 2 tuần (`ui/streamlit_app.py`):**
    - Mở rộng phạm vi tải lịch và bảng danh sách sang trọn vẹn **2 tuần làm việc (`15/03/2027 – 26/03/2027`)**, hỗ trợ nút chuyển tuần `prev/next/today` khớp hoàn toàn với bảng tham chiếu 14 ngày.
    - Khi hệ thống dừng tại điểm ngắt HITL (`pending_action != None`), tự động nhảy tới đúng tuần chứa sự kiện (`initialDate`) và chồng lớp các khối xem trước trực quan ngay trên lịch:
-     - `✨ [DỰ KIẾN MỚI]` (xanh ngọc `#06B6D4`) cho lịch sắp tạo mới.
-     - `↪️ [CŨ - SẮP DỜI]` (xám nét đứt `#CBD5E1`) và `🔄 [DỰ KIẾN DỜI TỚI]` (tím nổi `#9333EA`) cho lịch sắp được dời/điều phối.
-     - `🗑️ [SẮP HỦY]` (đỏ sẫm gạch ngang `#991B1B`) cho lịch sắp hủy.
+     - `[DỰ KIẾN MỚI]` (xanh ngọc `#06B6D4`) cho lịch sắp tạo mới.
+     - `[CŨ - SẮP DỜI]` (xám nét đứt `#CBD5E1`) và `[DỰ KIẾN DỜI TỚI]` (tím nổi `#9333EA`) cho lịch sắp được dời/điều phối.
+     - `[SẮP HỦY]` (đỏ sẫm gạch ngang `#991B1B`) cho lịch sắp hủy.
    - Bổ sung chú thích màu (legend) ngay trên lịch, đưa **Log kỹ thuật** vào tab riêng (`🛠️ Log kỹ thuật`) và gom 4 nút kịch bản chạy nhanh thành lưới 2×2 gọn gàng.
 2. **Đa phương án gợi ý khung giờ cùng ngày & đổi lựa chọn linh hoạt (`cpsat_scheduler.py`, `schemas.py`, `nodes.py`):**
    - Nâng cấp `_find_same_day_alternatives()` tìm tối đa **3 khung giờ trống khác nhau** trong cùng ngày, ưu tiên phân bổ cả sáng và chiều khi có thể.
@@ -82,7 +82,7 @@ flowchart TD
 4. **Chống lỗi `503/504`, tự động fallback model & kiểm soát phiên xử lý (`config.py`, `llm_factory.py`, `nodes.py`, `ui/streamlit_app.py`):**
    - Bổ sung `FALLBACK_CLOUD_MODEL` (mặc định `gemini-3.8-flash`) và timeout ngắn (`14s`), tự động retry delay ngắn (`1–2s`) khi gặp `429/503/504/UNAVAILABLE/DEADLINE_EXCEEDED` và chuyển sang model dự phòng khi model chính quá tải.
    - Chặn hoàn toàn rò rỉ chuỗi lỗi gRPC/JSON ra khung chat, luôn ghi nhận đủ `extract_time_ms`, tên model thực chạy và lỗi kỹ thuật vào `debug_info`.
-   - Giao diện dùng `st.status(...)` hiển thị tiến độ từng bước kèm nút **⏹️ Dừng / Đặt lại phiên xử lý** (và hướng dẫn bấm nút Stop góc trên phải khi mạng chậm).
+   - Giao diện dùng `st.status(...)` hiển thị tiến độ từng bước kèm nút **Dừng / Đặt lại phiên xử lý** (và hướng dẫn bấm nút Stop góc trên phải khi mạng chậm).
 5. **Hoàn thiện lời chào (`REG01`) & quy tắc ưu tiên Ban Giám đốc (`nodes.py`):**
    - Lời chào liệt kê đủ 5 nhóm chức năng chính (Đặt lịch mới, Dời lịch theo `#ID`, Hủy lịch, Tra cứu lịch, Dừng ngang bằng `"thôi"`) kèm ví dụ tiếng Việt ngắn gọn.
    - Trong `solve_schedule_node`, khi `priority` để trống (`None`) nhưng thành phần có nhân sự `seniority_level == 3` (Ban Giám đốc), hệ thống tự động nâng `priority` mặc định lên `3` (Cao).
@@ -128,7 +128,7 @@ Ngoài ra, hàm `find_meetings()` hỗ trợ tra cuộc họp theo mã `#ID` (c�
 - **Tự động gợi ý tối đa 3 khung giờ thay thế:** Khi khung giờ hẹp bị `INFEASIBLE` (đụng lịch cố định, giờ trưa hoặc lịch cùng ưu tiên) hoặc khi người dùng hỏi thêm khung giờ khác trong ngày, hệ thống tự chạy `_find_same_day_alternatives()` với `allow_reschedule = False` và ràng buộc loại trừ giờ bắt đầu để đề xuất tối đa **3 khung giờ trống khác nhau** (ưu tiên đa dạng sáng/chiều).
 
 ### 2.4. Cơ chế xác nhận an toàn HITL, Giao dịch nguyên tử & Hiển thị `#ID`
-- **Human-in-the-Loop (HITL):** Mọi thao tác thay đổi dữ liệu (`create`, `reschedule`, `cancel`) đều tạm dừng trước `commit_db_node`. Người dùng có thể xác nhận bằng nút bấm UI (`✅ Đồng ý cập nhật` / `❌ Hủy bỏ`) hoặc gõ chữ trực tiếp (`đồng ý`, `ok`, `chốt`, `hủy`, `không`, ...). Nếu người dùng chuyển sang yêu cầu khác khi đang có thao tác treo, hệ thống tự động hủy thao tác treo cũ trước khi chạy câu mới.
+- **Human-in-the-Loop (HITL):** Mọi thao tác thay đổi dữ liệu (`create`, `reschedule`, `cancel`) đều tạm dừng trước `commit_db_node`. Người dùng có thể xác nhận bằng nút bấm UI (`Đồng ý cập nhật` / `Hủy bỏ`) hoặc gõ chữ trực tiếp (`đồng ý`, `ok`, `chốt`, `hủy`, `không`, ...). Nếu người dùng chuyển sang yêu cầu khác khi đang có thao tác treo, hệ thống tự động hủy thao tác treo cũ trước khi chạy câu mới.
 - **Giao dịch nguyên tử (`apply_schedule_changes`):** Cập nhật giờ/phòng cho các lịch bị điều phối và chèn lịch mới trong cùng một transaction SQLite (tự rollback khi có lỗi) và luôn đóng kết nối an toàn trên Windows.
 - **Đồng bộ mã định danh `#ID` trên toàn hệ thống:** Hiển thị nhất quán `#ID` trên lịch tuần trực quan (`#11 Review code...`), hộp thông tin chi tiết khi nhấp sự kiện (`eventClick`), tab bảng danh sách chi tiết, kết quả tra cứu chat và thẻ xác nhận HITL — giúp người dùng gọi nhanh thao tác dời/hủy chính xác theo mã (VD: `"Dời lịch #11 sang 15h chiều thứ Tư"`).
 - **Giao diện Web Demo giàu công cụ hỗ trợ:** Lọc lịch theo nhân sự / phòng họp, 4 nút kịch bản chạy nhanh, mã màu trực quan theo mức ưu tiên & lịch khóa, nút **Khôi phục mẫu** (reset 21 lịch nền), nút **Chat mới**, và mục **Log kỹ thuật** hiển thị thời gian gọi LLM (ms), thời gian giải OR-Tools (ms), trạng thái Solver và JSON trích xuất.
