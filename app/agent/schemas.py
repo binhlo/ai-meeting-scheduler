@@ -63,20 +63,72 @@ class SchedulingRequest(BaseModel):
         default=None,
         description="True nếu người dùng yêu cầu thiết bị họp trực tuyến/video.",
     )
+    request_alternatives: bool = Field(
+        default=False,
+        description=(
+            "True nếu người dùng đang hỏi xem các khung giờ trống/phương án khác trong cùng ngày "
+            "(VD: 'có khung giờ nào khác tốt hơn trong ngày không?', 'còn khung giờ nào khác không?')."
+        ),
+    )
+    selected_alternative_index: Optional[int] = Field(
+        default=None,
+        description=(
+            "Số thứ tự (bắt đầu từ 1: 1, 2, 3...) của phương án gợi ý mà người dùng chọn "
+            "(VD: 'chọn khung thứ 2' -> 2, 'phương án 3' -> 3)."
+        ),
+    )
+
+
+ExecutionTraceStatus = Literal[
+    "done", "skipped", "infeasible", "fallback", "paused", "error"
+]
+
+
+class ExecutionTraceStep(TypedDict, total=False):
+    step: int
+    node: str
+    title: str
+    status: ExecutionTraceStatus
+    duration_ms: Optional[float]
+    used: str
+    did: str
+    found: str
+    skip_reason: Optional[str]
+
+
+class DebugInfo(TypedDict, total=False):
+    extract_time_ms: Optional[float]
+    solve_time_ms: Optional[float]
+    solver_status: Optional[str]
+    llm_model: Optional[str]
+    model_used: Optional[str]
+    used_fallback: bool
+    llm_attempts: int
+    llm_error: Optional[str]
+    error: Optional[str]
+    llm_attempt_errors: List[str]
+    effective_priority: Optional[int]
+    extracted_json: Dict[str, Any]
+    affected_date: Optional[str]
+    source_date: Optional[str]
+    fast_abort: bool
+    execution_trace: List[ExecutionTraceStep]
 
 
 class MeetingAgentState(TypedDict, total=False):
     user_message: str
     chat_history: List[Dict[str, str]]
+    model_override: Optional[str]
     draft_request: Optional[Dict[str, Any]]
     resolved_employees: List[Dict[str, Any]]
     ambiguous_mentions: List[Dict[str, Any]]
     not_found_mentions: List[str]
     vague_mentions: List[str]
     missing_fields: List[str]
+    suggested_alternatives: List[Dict[str, Any]]
     solver_result: Optional[Dict[str, Any]]
     pending_action: Optional[Dict[str, Any]]
     action_cancelled: bool
     assistant_response: str
     last_error: Optional[str]
-    debug_info: Dict[str, Any]
+    debug_info: DebugInfo

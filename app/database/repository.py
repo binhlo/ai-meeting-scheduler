@@ -4,7 +4,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
-from app.config import DB_PATH
+from app.config import DB_PATH, DEMO_DISPLAY_END, DEMO_DISPLAY_START
 from app.database.seed_data import init_and_seed_db
 
 
@@ -445,20 +445,171 @@ class SchedulerRepository:
             )
             return cur.rowcount > 0
 
-    def check_conflicts(self, start_date: str, end_date: str) -> List[str]:
-        """Hàm kiểm tra độc lập đảm bảo CSDL hiện tại có 0 xung đột cứng."""
-        meetings = self.get_meetings_in_range(start_date, end_date)
+    @staticmethod
+    def _detect_meeting_conflicts(meetings: List[Dict[str, Any]]) -> List[str]:
+        """Kiểm tra xung đột cứng (trùng phòng hoặc trùng nhân sự) trên một danh sách cuộc họp."""
         conflicts: List[str] = []
         for i in range(len(meetings)):
             for j in range(i + 1, len(meetings)):
                 m1, m2 = meetings[i], meetings[j]
                 if m1["start_time"] < m2["end_time"] and m2["start_time"] < m1["end_time"]:
-                    if m1["room_id"] is not None and m1["room_id"] == m2["room_id"]:
-                        conflicts.append(f"Trùng phòng {m1['room_name']}: #{m1['id']} và #{m2['id']}")
-                    shared_emps = set(m1["participant_ids"]) & set(m2["participant_ids"])
+                    if m1.get("room_id") is not None and m1.get("room_id") == m2.get("room_id"):
+                        conflicts.append(
+                            f"Trùng phòng {m1.get('room_name')}: #{m1.get('id', 'NEW')} và #{m2.get('id', 'NEW')}"
+                        )
+                    shared_emps = set(m1.get("participant_ids") or []) & set(
+                        m2.get("participant_ids") or []
+                    )
                     if shared_emps:
-                        conflicts.append(f"Trùng nhân sự {sorted(shared_emps)}: #{m1['id']} và #{m2['id']}")
+                        conflicts.append(
+                            f"Trùng nhân sự {sorted(shared_emps)}: #{m1.get('id', 'NEW')} và #{m2.get('id', 'NEW')}"
+                        )
         return conflicts
+
+    def check_conflicts(self, start_date: str, end_date: str) -> List[str]:
+        """Hàm kiểm tra độc lập đảm bảo CSDL hiện tại có 0 xung đột cứng."""
+        meetings = self.get_meetings_in_range(start_date, end_date)
+        return self._detect_meeting_conflicts(meetings)
+
+    def get_dashboard_metrics(
+        self,
+        start_date: str = DEMO_DISPLAY_START,
+        end_date: str = DEMO_DISPLAY_END,
+    ) -> Dict[str, Any]:
+        """
+        Đọc 100% số liệu thật từ SQLite cho Sidebar Footer và 4 thẻ KPI Màn hình 1.
+        Không dùng số liệu cứng hoặc trang trí.
+        """
+        scheduled_meetings = self.get_meetings_in_range(start_date, end_date, status="scheduled")
+        cancelled_meetings = self.get_meetings_in_range(start_date, end_date, status="cancelled")
+        conflicts = self._detect_meeting_conflicts(scheduled_meetings)
+        locked_count = sum(1 for m in scheduled_meetings if int(m.get("is_locked") or 0) == 1)
+
+        with self._connect() as conn:
+            employees_count = int(conn.execute("SELECT COUNT(*) FROM employees").fetchone()[0])
+            rooms_count = int(conn.execute("SELECT COUNT(*) FROM rooms").fetchone()[0])
+
+        return {
+            "start_date": start_date,
+            "end_date": end_date,
+            "scheduled_meetings_count": len(scheduled_meetings),
+            "cancelled_meetings_count": len(cancelled_meetings),
+            "locked_meetings_count": locked_count,
+            "conflicts": conflicts,
+            "conflict_count": len(conflicts),
+            "is_conflict_free": len(conflicts) == 0,
+            "employees_count": employees_count,
+            "rooms_count": rooms_count,
+        }
+
+    def get_day_comparison_snapshot(
+        self,
+        target_date: str,
+        pending_action: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Tạo ảnh chụp đối chiếu 1 ngày (Trước -> Sau) trong bộ nhớ (không ghi xuống SQLite)
+        phục vụ Dải đối chiếu lịch 08:30-17:30 và kiểm chứng xung đột của Màn hình Sandbox.
+        """
+        before_raw = self.get_meetings_in_range(target_date, target_date, status="scheduled")
+        before_conflicts = self._detect_meeting_conflicts(before_raw)
+        before_meetings = [dict(m, change_type="existing") for m in before_raw]
+
+        if not pending_action:
+            return {
+                "target_date": target_date,
+                "before_meetings": before_meetings,
+                "after_meetings": [dict(m, change_type="unchanged") for m in before_raw],
+                "removed_meetings": [],
+                "before_conflicts": before_conflicts,
+                "before_conflict_count": len(before_conflicts),
+                "after_conflicts": before_conflicts,
+                "after_conflict_count": len(before_conflicts),
+                "is_after_conflict_free": len(before_conflicts) == 0,
+            }
+
+        after_by_id: Dict[int, Dict[str, Any]] = {
+            int(m["id"]): dict(m, change_type="unchanged") for m in before_raw
+        }
+        removed_meetings: List[Dict[str, Any]] = []
+        extra_new_meetings: List[Dict[str, Any]] = []
+
+        atype = pending_action.get("type")
+
+        if atype in ("create", "reschedule"):
+            moves: List[Dict[str, Any]] = []
+            if atype == "reschedule" and pending_action.get("target_meeting"):
+                moves.append(pending_action["target_meeting"])
+            moves.extend(pending_action.get("rescheduled_meetings") or [])
+
+            for move in moves:
+                mid = int(move["id"])
+                base_m = after_by_id.pop(mid, None)
+                if base_m is not None:
+                    removed_meetings.append(dict(base_m, change_type="moved_from"))
+                else:
+                    base_m = self.get_meeting_by_id(mid, status="scheduled")
+
+                new_start = move["new_start_time"]
+                if new_start[:10] == target_date:
+                    updated = dict(base_m or {})
+                    updated.update(
+                        {
+                            "id": mid,
+                            "title": move["title"],
+                            "start_time": new_start,
+                            "end_time": move["new_end_time"],
+                            "room_id": move.get("new_room_id", updated.get("room_id")),
+                            "room_name": move.get("new_room_name", updated.get("room_name")),
+                            "participant_ids": updated.get("participant_ids") or [],
+                            "change_type": "moved_to",
+                        }
+                    )
+                    after_by_id[mid] = updated
+
+        if atype == "create" and pending_action.get("new_meeting"):
+            nm = pending_action["new_meeting"]
+            if nm["start_time"][:10] == target_date:
+                extra_new_meetings.append(
+                    {
+                        "id": None,
+                        "title": nm["title"],
+                        "organizer_id": nm.get("organizer_id"),
+                        "room_id": nm.get("room_id"),
+                        "room_name": nm.get("room_name"),
+                        "start_time": nm["start_time"],
+                        "end_time": nm["end_time"],
+                        "priority": nm.get("priority", 2),
+                        "is_locked": nm.get("is_locked", 0),
+                        "participant_ids": list(nm.get("participant_ids") or []),
+                        "change_type": "new",
+                    }
+                )
+
+        if atype == "cancel" and pending_action.get("meeting"):
+            cancel_m = pending_action["meeting"]
+            cancel_id = int(cancel_m["id"])
+            removed = after_by_id.pop(cancel_id, None)
+            if removed is not None:
+                removed_meetings.append(dict(removed, change_type="cancelled"))
+
+        after_meetings = sorted(
+            list(after_by_id.values()) + extra_new_meetings,
+            key=lambda m: (m["start_time"], str(m.get("id") or "")),
+        )
+        after_conflicts = self._detect_meeting_conflicts(after_meetings)
+
+        return {
+            "target_date": target_date,
+            "before_meetings": before_meetings,
+            "after_meetings": after_meetings,
+            "removed_meetings": removed_meetings,
+            "before_conflicts": before_conflicts,
+            "before_conflict_count": len(before_conflicts),
+            "after_conflicts": after_conflicts,
+            "after_conflict_count": len(after_conflicts),
+            "is_after_conflict_free": len(after_conflicts) == 0,
+        }
 
 
 if __name__ == "__main__":
@@ -467,4 +618,5 @@ if __name__ == "__main__":
     print("1. Tra 'team Dev':", [e["full_name"] for e in repo.resolve_mention("team Dev")["employees"]])
     print("2. Tra 'Trưởng phòng Kỹ thuật':", [e["full_name"] for e in repo.resolve_mention("Trưởng phòng Kỹ thuật")["employees"]])
     print("3. Tra 'Trần Hoài Nam (Kinh doanh)':", [e["full_name"] for e in repo.resolve_mention("Trần Hoài Nam (Kinh doanh)")["employees"]])
-    print("4. Kiểm tra xung đột toàn tuần mẫu:", repo.check_conflicts("2027-03-15", "2027-03-19"))
+    print("4. Kiểm tra xung đột toàn 2 tuần mẫu:", repo.check_conflicts(DEMO_DISPLAY_START, DEMO_DISPLAY_END))
+    print("5. Chỉ số thật SQLite (get_dashboard_metrics):", repo.get_dashboard_metrics())

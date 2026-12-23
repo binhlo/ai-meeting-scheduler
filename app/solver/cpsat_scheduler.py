@@ -39,33 +39,98 @@ def _find_same_day_alternatives(
     rooms: List[Dict[str, Any]],
     new_meeting_spec: Dict[str, Any],
     anchor_iso: str,
+    max_alternatives: int = 3,
+    exclude_start_slots: Optional[List[int]] = None,
 ) -> List[Dict[str, Any]]:
-    """Tự động tìm khung giờ trống khả dụng khác trong cùng ngày làm việc."""
-    fallback_spec = dict(new_meeting_spec)
-    fallback_spec["window_start"] = None
-    fallback_spec["window_end"] = None
-    alt_res = solve_schedule(
-        target_date=target_date,
-        existing_meetings=existing_meetings,
-        rooms=rooms,
-        new_meeting_spec=fallback_spec,
-        allow_reschedule=False,
-        time_limit_seconds=1.0,
-        find_alternatives_on_infeasible=False,
-        anchor_iso=anchor_iso,
-    )
-    if alt_res["status"] in ("OPTIMAL", "FEASIBLE") and alt_res["new_meeting"]:
-        nm = alt_res["new_meeting"]
-        return [
+    """
+    Tự động tìm tối đa `max_alternatives` (mặc định 3) khung giờ trống khả dụng khác nhau
+    trong cùng ngày làm việc, ưu tiên phân bổ cả buổi sáng và buổi chiều nếu có.
+    """
+    duration_minutes = int(new_meeting_spec.get("duration_minutes", 0))
+    if duration_minutes <= 0:
+        return []
+    duration_slots = minutes_to_slots(duration_minutes)
+
+    alternatives: List[Dict[str, Any]] = []
+    seen_starts = {int(s) for s in (exclude_start_slots or [])}
+    chosen_starts: List[int] = list(seen_starts)
+
+    def _try_find(
+        win_start: Optional[str],
+        win_end: Optional[str],
+        blocked_slots: set,
+    ) -> Optional[Dict[str, Any]]:
+        fallback_spec = dict(new_meeting_spec)
+        fallback_spec["window_start"] = win_start
+        fallback_spec["window_end"] = win_end
+        alt_res = solve_schedule(
+            target_date=target_date,
+            existing_meetings=existing_meetings,
+            rooms=rooms,
+            new_meeting_spec=fallback_spec,
+            allow_reschedule=False,
+            time_limit_seconds=0.8,
+            find_alternatives_on_infeasible=False,
+            anchor_iso=anchor_iso,
+            excluded_start_slots=sorted(blocked_slots),
+        )
+        if alt_res["status"] in ("OPTIMAL", "FEASIBLE") and alt_res["new_meeting"]:
+            return alt_res["new_meeting"]
+        return None
+
+    def _record(nm: Optional[Dict[str, Any]]) -> bool:
+        if not nm:
+            return False
+        s_slot = iso_to_slot(nm["start_time"])
+        if s_slot in seen_starts:
+            return False
+        seen_starts.add(s_slot)
+        chosen_starts.append(s_slot)
+        alternatives.append(
             {
                 "start_time": nm["start_time"],
                 "end_time": nm["end_time"],
+                "start_hhmm": nm["start_time"][11:16],
+                "end_hhmm": nm["end_time"][11:16],
                 "room_id": nm["room_id"],
                 "room_name": nm["room_name"],
                 "label": f"{nm['start_time'][11:16]} - {nm['end_time'][11:16]} ({nm['room_name']})",
             }
-        ]
-    return []
+        )
+        return True
+
+    # Lượt 1: Ưu tiên phân bổ đa dạng cả buổi sáng và buổi chiều (nếu khả dụng)
+    if len(alternatives) < max_alternatives:
+        _record(_try_find("08:30", "12:00", seen_starts))
+    if len(alternatives) < max_alternatives:
+        _record(_try_find("13:30", "17:30", seen_starts))
+
+    # Lượt 2: Tìm thêm các khung giờ hoàn toàn không chồng lấn với các khung đã chọn
+    while len(alternatives) < max_alternatives:
+        non_overlap_blocked = set(seen_starts)
+        for cs in chosen_starts:
+            for offset in range(-duration_slots + 1, duration_slots):
+                if cs + offset >= 0:
+                    non_overlap_blocked.add(cs + offset)
+        if not _record(_try_find(None, None, non_overlap_blocked)):
+            break
+
+    # Lượt 3: Nếu ngày hẹp, nới dần khoảng cách tối thiểu 30 phút (2 khe) rồi 15 phút (loại đúng giờ bắt đầu)
+    for min_gap in (2, 1):
+        while len(alternatives) < max_alternatives:
+            spaced_blocked = set(seen_starts)
+            for cs in chosen_starts:
+                for offset in range(-min_gap + 1, min_gap):
+                    if cs + offset >= 0:
+                        spaced_blocked.add(cs + offset)
+            if not _record(_try_find(None, None, spaced_blocked)):
+                break
+
+    alternatives.sort(key=lambda item: item["start_time"])
+    return alternatives[:max_alternatives]
+
+
+find_same_day_alternatives = _find_same_day_alternatives
 
 
 def solve_schedule(
@@ -78,6 +143,7 @@ def solve_schedule(
     time_limit_seconds: float = 2.0,
     find_alternatives_on_infeasible: bool = True,
     anchor_iso: str = DEMO_ANCHOR_DATETIME,
+    excluded_start_slots: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
     """
     Giải bài toán xếp lịch và điều phối xung đột bằng Google OR-Tools CP-SAT.
@@ -191,6 +257,9 @@ def solve_schedule(
     new_start = model.NewIntVarFromDomain(
         cp_model.Domain.FromIntervals(new_start_domains), "new_start"
     )
+    if excluded_start_slots:
+        for ex_slot in set(excluded_start_slots):
+            model.Add(new_start != int(ex_slot))
     new_end = model.NewIntVar(0, 40, "new_end")
     model.Add(new_end == new_start + duration_slots)
     new_interval = model.NewIntervalVar(new_start, duration_slots, new_end, "new_interval")

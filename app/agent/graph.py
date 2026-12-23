@@ -1,5 +1,5 @@
 import sqlite3
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, StateGraph
@@ -7,6 +7,7 @@ from langgraph.graph import END, StateGraph
 from app.agent.nodes import (
     abort_node,
     ask_clarification_node,
+    build_fast_abort_debug_info,
     chat_fallback_node,
     commit_db_node,
     extract_node,
@@ -131,7 +132,9 @@ CANCEL_WORDS = {"hủy", "huy", "không", "khong", "thôi", "thoi", "bỏ", "bo"
 ABORT_WORDS = {"dừng", "dung", "dừng lại", "dung lai", "thôi", "thoi", "bỏ qua", "bo qua", "hủy yêu cầu", "huy yeu cau", "không đặt nữa", "khong dat nua", "stop", "abort"}
 
 
-def confirm_agent_action(thread_id: str, approved: bool) -> Dict[str, Any]:
+def confirm_agent_action(
+    thread_id: str, approved: bool, record_history: bool = True
+) -> Dict[str, Any]:
     """Hàm xác nhận Đồng ý / Hủy khi Agent đang dừng ở điểm ngắt HITL."""
     config = {"configurable": {"thread_id": thread_id}}
     if not approved:
@@ -140,10 +143,10 @@ def confirm_agent_action(thread_id: str, approved: bool) -> Dict[str, Any]:
     result = agent_graph.invoke(None, config=config)
     reply = result.get("assistant_response", "")
 
-    # Cập nhật lịch sử hội thoại
-    history = list(result.get("chat_history") or [])
-    history.append({"role": "assistant", "content": reply})
-    agent_graph.update_state(config, {"chat_history": history[-10:]})
+    if record_history:
+        history = list(result.get("chat_history") or [])
+        history.append({"role": "assistant", "content": reply})
+        agent_graph.update_state(config, {"chat_history": history[-10:]})
 
     return {
         "response": reply,
@@ -153,7 +156,11 @@ def confirm_agent_action(thread_id: str, approved: bool) -> Dict[str, Any]:
     }
 
 
-def run_agent_turn(thread_id: str, user_message: str) -> Dict[str, Any]:
+def run_agent_turn(
+    thread_id: str,
+    user_message: str,
+    model_override: Optional[str] = None,
+) -> Dict[str, Any]:
     """Gửi 1 lượt tin nhắn tiếng Việt vào AI Agent."""
     config = {"configurable": {"thread_id": thread_id}}
     snapshot = agent_graph.get_state(config)
@@ -165,8 +172,31 @@ def run_agent_turn(thread_id: str, user_message: str) -> Dict[str, Any]:
             return confirm_agent_action(thread_id, approved=True)
         if cleaned in CANCEL_WORDS or cleaned in ABORT_WORDS:
             return confirm_agent_action(thread_id, approved=False)
-        # Người dùng chuyển ý -> hủy thao tác treo cũ trước khi xử lý câu mới
-        confirm_agent_action(thread_id, approved=False)
+
+        # Người dùng không chốt mà hỏi thêm khung giờ khác / chỉnh sửa / đổi ý:
+        # Hủy điểm ngắt treo cũ nhưng GIỮ LẠI bản nháp ngữ cảnh để lượt mới hiểu tiếp được
+        snap_vals = snapshot.values or {}
+        saved_draft = dict(snap_vals["draft_request"]) if snap_vals.get("draft_request") else None
+        saved_alts = list(snap_vals.get("suggested_alternatives") or [])
+        prev_pending = snap_vals.get("pending_action")
+        if saved_draft is not None:
+            saved_draft["awaiting_followup"] = True
+            if prev_pending:
+                if prev_pending.get("type") == "create" and prev_pending.get("new_meeting"):
+                    saved_draft["last_proposed_start"] = prev_pending["new_meeting"]["start_time"][11:16]
+                elif prev_pending.get("type") == "reschedule" and prev_pending.get("target_meeting"):
+                    saved_draft["last_proposed_start"] = prev_pending["target_meeting"]["new_start_time"][11:16]
+                    saved_draft["source_meeting_date"] = prev_pending["target_meeting"]["old_start_time"][:10]
+
+        confirm_agent_action(thread_id, approved=False, record_history=False)
+        if saved_draft is not None or saved_alts:
+            agent_graph.update_state(
+                config,
+                {
+                    "draft_request": saved_draft,
+                    "suggested_alternatives": saved_alts,
+                },
+            )
         snapshot = agent_graph.get_state(config)
 
     # 2. Lối tắt dừng/hủy ngang tức thì khi đang có bản nháp hỏi làm rõ (không cần gọi LLM)
@@ -176,31 +206,38 @@ def run_agent_turn(thread_id: str, user_message: str) -> Dict[str, Any]:
         history = list(prev_values.get("chat_history") or [])
         history.append({"role": "user", "content": user_message})
         history.append({"role": "assistant", "content": reply})
+        fast_abort_dbg = build_fast_abort_debug_info()
         agent_graph.update_state(
             config,
             {
                 "draft_request": None,
                 "pending_action": None,
+                "suggested_alternatives": [],
                 "ambiguous_mentions": [],
                 "not_found_mentions": [],
                 "vague_mentions": [],
                 "missing_fields": [],
                 "assistant_response": reply,
                 "chat_history": history[-10:],
+                "debug_info": fast_abort_dbg,
             },
         )
         return {
             "response": reply,
             "waiting_confirmation": False,
             "pending_action": None,
-            "debug_info": {"fast_abort": True},
+            "debug_info": fast_abort_dbg,
         }
 
     prev_history = list(prev_values.get("chat_history") or [])
     prev_history.append({"role": "user", "content": user_message})
 
     result = agent_graph.invoke(
-        {"user_message": user_message, "chat_history": prev_history[-10:]},
+        {
+            "user_message": user_message,
+            "chat_history": prev_history[-10:],
+            "model_override": model_override,
+        },
         config=config,
     )
 

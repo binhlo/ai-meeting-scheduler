@@ -1,4 +1,4 @@
-# AI Agent Lập và Điều Phối Lịch Họp Doanh Nghiệp (Demo v1.1)
+# AI Agent Lập và Điều Phối Lịch Họp Doanh Nghiệp (Demo v1.2)
 
 Hệ thống trợ lý AI lập lịch và điều phối xung đột cuộc họp doanh nghiệp bằng tiếng Việt tự nhiên, xây dựng theo **kiến trúc lai Neuro-Symbolic** kết hợp giữa **LLM Structured Output (Google Gemini)**, **LangGraph (có Human-in-the-Loop)**, **bộ giải tối ưu tổ hợp Google OR-Tools CP-SAT** và **SQLite**.
 
@@ -21,8 +21,8 @@ Hệ thống tách bạch rõ hai trách nhiệm theo hướng **Neuro-Symbolic*
 
 | Tầng | Thành phần công nghệ | Vai trò chính trong mã nguồn |
 |---|---|---|
-| **Giao diện (UI / CLI)** | `Streamlit`, `streamlit-calendar`, CLI | Giao diện Web trực quan (Chat + Thẻ xác nhận HITL + Lịch tuần + Bảng chi tiết + Log kỹ thuật) tại `ui/streamlit_app.py` và chế độ chạy thử dòng lệnh tại `app/agent/graph.py`. |
-| **Hiểu ngôn ngữ (Neural)** | `langchain-google-genai`, `Pydantic` | Trích xuất ý định và thực thể tiếng Việt sang `SchedulingRequest` (`app/agent/llm_factory.py`, `app/agent/prompts.py`, `app/agent/schemas.py`). |
+| **Giao diện (UI / CLI)** | `Streamlit`, `streamlit-calendar`, CLI | Giao diện Web trực quan (Chat + `st.status` + Nút dừng phiên + Visual HITL trên lịch 2 tuần + Bảng chi tiết + Tab Log kỹ thuật riêng) tại `ui/streamlit_app.py` và chế độ CLI tại `app/agent/graph.py`. |
+| **Hiểu ngôn ngữ (Neural)** | `langchain-google-genai`, `Pydantic` | Trích xuất ý định và thực thể tiếng Việt sang `SchedulingRequest`, hỗ trợ retry ngắn & tự động fallback model (`app/agent/llm_factory.py`, `app/agent/prompts.py`, `app/agent/schemas.py`). |
 | **Điều phối & HITL** | `LangGraph`, `SqliteSaver` | Đồ thị trạng thái 10 nút (`app/agent/graph.py`, `app/agent/nodes.py`), lưu checkpoint theo `thread_id` (`data/langgraph_checkpoints.db`), chặn ghi bằng `interrupt_before=["commit_db_node"]`. |
 | **Giải tối ưu (Symbolic)** | `Google OR-Tools CP-SAT` | Mô hình hóa biến khoảng (`IntervalVar`), ràng buộc `AddNoOverlap`, điều phối ưu tiên và tìm phương án thay thế (`app/solver/cpsat_scheduler.py`, `app/solver/time_utils.py`). |
 | **Lưu trữ (Persistence)** | `SQLite 3` | Quản lý 4 bảng dữ liệu nghiệp vụ (`data/scheduler.db`), phân giải tên tiếng Việt, giao dịch nguyên tử và kiểm tra xung đột (`app/database/`). |
@@ -63,7 +63,29 @@ flowchart TD
 
 ---
 
-## 2. Các tính năng chính & Cải tiến ở bản Demo v1.1
+## 2. Các tính năng chính & Cải tiến ở bản Demo v1.2
+
+### 2.0. Nâng cấp mới nổi bật trong bản Demo v1.2
+1. **Visual HITL trực tiếp trên bảng lịch & Mở rộng lịch 2 tuần (`ui/streamlit_app.py`):**
+   - Mở rộng phạm vi tải lịch và bảng danh sách sang trọn vẹn **2 tuần làm việc (`15/03/2027 – 26/03/2027`)**, hỗ trợ nút chuyển tuần `prev/next/today` khớp hoàn toàn với bảng tham chiếu 14 ngày.
+   - Khi hệ thống dừng tại điểm ngắt HITL (`pending_action != None`), tự động nhảy tới đúng tuần chứa sự kiện (`initialDate`) và chồng lớp các khối xem trước trực quan ngay trên lịch:
+     - `✨ [DỰ KIẾN MỚI]` (xanh ngọc `#06B6D4`) cho lịch sắp tạo mới.
+     - `↪️ [CŨ - SẮP DỜI]` (xám nét đứt `#CBD5E1`) và `🔄 [DỰ KIẾN DỜI TỚI]` (tím nổi `#9333EA`) cho lịch sắp được dời/điều phối.
+     - `🗑️ [SẮP HỦY]` (đỏ sẫm gạch ngang `#991B1B`) cho lịch sắp hủy.
+   - Bổ sung chú thích màu (legend) ngay trên lịch, đưa **Log kỹ thuật** vào tab riêng (`🛠️ Log kỹ thuật`) và gom 4 nút kịch bản chạy nhanh thành lưới 2×2 gọn gàng.
+2. **Đa phương án gợi ý khung giờ cùng ngày & đổi lựa chọn linh hoạt (`cpsat_scheduler.py`, `schemas.py`, `nodes.py`):**
+   - Nâng cấp `_find_same_day_alternatives()` tìm tối đa **3 khung giờ trống khác nhau** trong cùng ngày, ưu tiên phân bổ cả sáng và chiều khi có thể.
+   - Lưu danh sách `suggested_alternatives` vào state/draft; hỗ trợ người dùng chọn theo thứ tự (*"chọn khung thứ 2"*), chỉ định giờ mới (*"xếp khung 15h"*) hoặc hỏi thêm (*"có khung giờ nào khác tốt hơn trong ngày không?"*) ngay cả khi đặt lịch bình thường chứ không chỉ khi `INFEASIBLE`.
+3. **Phân giải chặt thời gian tương đối & giữ ngữ cảnh nhiều lượt (`prompts.py`, `nodes.py`):**
+   - Quy tắc rõ ràng cho `"ngày mai"`, `"hôm sau / ngày hôm sau"` (bám ngày `D` của cuộc họp đang trao đổi → `D+1`), `"thứ X tuần sau"` (tra tuần 2 `22/03 – 26/03`), `"hôm qua / hôm trước"` (ngày quá khứ để tầng Symbolic chặn rõ ràng), và các cụm mơ hồ (`"hôm khác"`, `"ngày khác"`, `"bữa nào rảnh"`, `"tuần sau"` không nêu thứ → bắt buộc `target_date = null` để hỏi lại).
+   - Gia cố hợp nhất `draft_request` trong `extract_node`: tự kế thừa các trường quan trọng (`participants`, `duration_minutes`, `require_projector`, `require_video_conf`, `meeting_id`, `priority`) khi đang ở luồng làm rõ/chọn phương án mà không phụ thuộc hoàn toàn vào cờ `is_new_request`.
+4. **Chống lỗi `503/504`, tự động fallback model & kiểm soát phiên xử lý (`config.py`, `llm_factory.py`, `nodes.py`, `ui/streamlit_app.py`):**
+   - Bổ sung `FALLBACK_CLOUD_MODEL` (mặc định `gemini-3.8-flash`) và timeout ngắn (`14s`), tự động retry delay ngắn (`1–2s`) khi gặp `429/503/504/UNAVAILABLE/DEADLINE_EXCEEDED` và chuyển sang model dự phòng khi model chính quá tải.
+   - Chặn hoàn toàn rò rỉ chuỗi lỗi gRPC/JSON ra khung chat, luôn ghi nhận đủ `extract_time_ms`, tên model thực chạy và lỗi kỹ thuật vào `debug_info`.
+   - Giao diện dùng `st.status(...)` hiển thị tiến độ từng bước kèm nút **⏹️ Dừng / Đặt lại phiên xử lý** (và hướng dẫn bấm nút Stop góc trên phải khi mạng chậm).
+5. **Hoàn thiện lời chào (`REG01`) & quy tắc ưu tiên Ban Giám đốc (`nodes.py`):**
+   - Lời chào liệt kê đủ 5 nhóm chức năng chính (Đặt lịch mới, Dời lịch theo `#ID`, Hủy lịch, Tra cứu lịch, Dừng ngang bằng `"thôi"`) kèm ví dụ tiếng Việt ngắn gọn.
+   - Trong `solve_schedule_node`, khi `priority` để trống (`None`) nhưng thành phần có nhân sự `seniority_level == 3` (Ban Giám đốc), hệ thống tự động nâng `priority` mặc định lên `3` (Cao).
 
 ### 2.1. Xử lý trọn vẹn 6 nhóm ý định (`intent`)
 - **`create` (Đặt lịch mới):** Hỗ trợ hội thoại bổ sung nhiều lượt (hợp nhất thông tin mới vào `draft_request`), tự chọn người chủ trì (`organizer_id`) là nhân sự có `seniority_level` cao nhất trong nhóm tham gia, tự tạo tiêu đề mặc định nếu người dùng không nêu rõ.
@@ -103,14 +125,14 @@ Ngoài ra, hàm `find_meetings()` hỗ trợ tra cuộc họp theo mã `#ID` (c�
 - **Hàm mục tiêu tối thiểu hóa tổng chi phí:**
   $$\min \sum_{m} \Big( 1000 \cdot w_m \cdot \text{moved}_m + 10 \cdot w_m \cdot |s_m - s_m^{\text{old}}| \Big) + 2 \cdot s_{\text{new}} + \sum_{r} (\text{cap}_r - n_{\text{new}}) \cdot b_r$$
   trong đó $w_m = \max(1,\; \text{priority}_m \times \text{max\_seniority}_m)$ nhằm ưu tiên giữ nguyên các cuộc họp quan trọng hoặc có lãnh đạo cấp cao, đồng thời chọn khung giờ sớm nhất và phòng vừa khít số người nhất.
-- **Tự động gợi ý khung giờ thay thế:** Khi khung giờ hẹp bị `INFEASIBLE` (đụng lịch cố định, giờ trưa hoặc lịch cùng ưu tiên), hệ thống tự chạy lại solver toàn ngày với `allow_reschedule = False` để đề xuất khung giờ trống khả dụng khác trong cùng ngày.
+- **Tự động gợi ý tối đa 3 khung giờ thay thế:** Khi khung giờ hẹp bị `INFEASIBLE` (đụng lịch cố định, giờ trưa hoặc lịch cùng ưu tiên) hoặc khi người dùng hỏi thêm khung giờ khác trong ngày, hệ thống tự chạy `_find_same_day_alternatives()` với `allow_reschedule = False` và ràng buộc loại trừ giờ bắt đầu để đề xuất tối đa **3 khung giờ trống khác nhau** (ưu tiên đa dạng sáng/chiều).
 
 ### 2.4. Cơ chế xác nhận an toàn HITL, Giao dịch nguyên tử & Hiển thị `#ID`
 - **Human-in-the-Loop (HITL):** Mọi thao tác thay đổi dữ liệu (`create`, `reschedule`, `cancel`) đều tạm dừng trước `commit_db_node`. Người dùng có thể xác nhận bằng nút bấm UI (`✅ Đồng ý cập nhật` / `❌ Hủy bỏ`) hoặc gõ chữ trực tiếp (`đồng ý`, `ok`, `chốt`, `hủy`, `không`, ...). Nếu người dùng chuyển sang yêu cầu khác khi đang có thao tác treo, hệ thống tự động hủy thao tác treo cũ trước khi chạy câu mới.
 - **Giao dịch nguyên tử (`apply_schedule_changes`):** Cập nhật giờ/phòng cho các lịch bị điều phối và chèn lịch mới trong cùng một transaction SQLite (tự rollback khi có lỗi) và luôn đóng kết nối an toàn trên Windows.
 - **Đồng bộ mã định danh `#ID` trên toàn hệ thống:** Hiển thị nhất quán `#ID` trên lịch tuần trực quan (`#11 Review code...`), hộp thông tin chi tiết khi nhấp sự kiện (`eventClick`), tab bảng danh sách chi tiết, kết quả tra cứu chat và thẻ xác nhận HITL — giúp người dùng gọi nhanh thao tác dời/hủy chính xác theo mã (VD: `"Dời lịch #11 sang 15h chiều thứ Tư"`).
 - **Giao diện Web Demo giàu công cụ hỗ trợ:** Lọc lịch theo nhân sự / phòng họp, 4 nút kịch bản chạy nhanh, mã màu trực quan theo mức ưu tiên & lịch khóa, nút **Khôi phục mẫu** (reset 21 lịch nền), nút **Chat mới**, và mục **Log kỹ thuật** hiển thị thời gian gọi LLM (ms), thời gian giải OR-Tools (ms), trạng thái Solver và JSON trích xuất.
-- **Xử lý lỗi LLM thân thiện:** Tự nhận diện lỗi giới hạn quota miễn phí (`429 / RESOURCE_EXHAUSTED`) và quá thời gian chờ (`timeout = 20s`) để phản hồi dễ hiểu cho người dùng.
+- **Xử lý lỗi LLM thân thiện & tự động fallback:** Tự nhận diện lỗi `429`, `503/UNAVAILABLE`, `504/DEADLINE_EXCEEDED`, retry ngắn và tự chuyển sang `FALLBACK_CLOUD_MODEL` (`gemini-3.8-flash`), không rò rỉ lỗi gRPC/JSON ra khung chat và ghi đầy đủ log vào tab `🛠️ Log kỹ thuật`.
 
 ---
 
@@ -142,7 +164,7 @@ ai-meeting-scheduler/
 │   └── langgraph_checkpoints.db    # CSDL lưu trạng thái hội thoại & điểm ngắt HITL của LangGraph
 ├── tests/
 │   ├── __init__.py
-│   └── test_solver.py              # 9 unit test (pytest) kiểm chứng solver, ràng buộc, phân giải tên & time_utils
+│   └── test_solver.py              # 12 unit test (pytest) kiểm chứng solver, đa gợi ý, ưu tiên BGĐ, phân giải tên & lỗi thân thiện
 ├── ui/
 │   └── streamlit_app.py            # Ứng dụng Web Demo (Streamlit + streamlit-calendar)
 ├── .env                            # Biến môi trường cục bộ chứa API Key (tự tạo, không commit)
@@ -151,7 +173,7 @@ ai-meeting-scheduler/
 └── README.md                       # Tài liệu dự án
 ```
 
-> **Lưu ý về cấu hình LLM trong bản Demo v1.1:** `app/config.py` định nghĩa sẵn hai biến `DEFAULT_CLOUD_MODEL` (mặc định `gemini-3.5-flash-lite`) và `DEFAULT_LOCAL_MODEL` (dự phòng mở rộng), tuy nhiên `app/agent/llm_factory.py` ở phiên bản hiện tại chỉ hỗ trợ chạy mô hình đám mây (`provider="cloud"` qua Google Gemini API).
+> **Lưu ý về cấu hình LLM trong bản Demo v1.2:** `app/config.py` định nghĩa `DEFAULT_CLOUD_MODEL` (mặc định `gemini-3.5-flash-lite`), `FALLBACK_CLOUD_MODEL` (mặc định `gemini-3.8-flash`), `LLM_TIMEOUT_SECONDS` (mặc định `14` giây) và `DEFAULT_LOCAL_MODEL` (dự phòng mở rộng). `app/agent/llm_factory.py` hỗ trợ tự động retry ngắn và fallback sang `FALLBACK_CLOUD_MODEL` khi model chính quá tải.
 
 ---
 
@@ -235,10 +257,11 @@ Tạo file `.env` ngay tại thư mục gốc `ai-meeting-scheduler/.env` với 
 ```env
 GEMINI_API_KEY=your_gemini_api_key_here
 DEFAULT_CLOUD_MODEL=gemini-3.5-flash-lite
+FALLBACK_CLOUD_MODEL=gemini-3.8-flash
 ```
 > **Bảo mật & Lưu ý mô hình:**
 > - **TUYỆT ĐỐI KHÔNG** chia sẻ hoặc đẩy file `.env` chứa khóa thật lên Git/kho lưu trữ công khai (`.env` đã được khai báo trong `.gitignore`).
-> - Nếu tài khoản Google AI Studio của bạn sử dụng tên model Gemini khác (ví dụ `gemini-2.5-flash`), chỉ cần cập nhật giá trị `DEFAULT_CLOUD_MODEL` trong file `.env`.
+> - Nếu tài khoản Google AI Studio của bạn sử dụng tên model Gemini khác, chỉ cần cập nhật `DEFAULT_CLOUD_MODEL` hoặc `FALLBACK_CLOUD_MODEL` trong file `.env`.
 
 ### Bước 5: Kiểm tra nhanh từng tầng hệ thống (từ dưới lên)
 
@@ -254,11 +277,11 @@ DEFAULT_CLOUD_MODEL=gemini-3.5-flash-lite
    ```
    *Kỳ vọng:* Tra đúng danh sách `team Dev`, `Trưởng phòng Kỹ thuật`, `Trần Hoài Nam (Kinh doanh)` và danh sách xung đột toàn tuần mẫu là `[]`.
 
-3. **Chạy bộ 9 bài kiểm thử tự động (Unit Tests cho Solver, Ràng buộc & Entity Resolution):**
+3. **Chạy bộ 12 bài kiểm thử tự động (Unit Tests cho Solver, Đa gợi ý, Ưu tiên BGĐ & Entity Resolution):**
    ```powershell
    pytest -v
    ```
-   *Kỳ vọng:* `9 passed` (kiểm chứng đầy đủ 4 kịch bản cốt lõi, giới hạn sức chứa, không đẩy lịch cùng ưu tiên, chặn cuối tuần/quá khứ/nghỉ trưa, bảo toàn máy chiếu khi dời lịch, phân giải thực thể và làm tròn khe 15 phút).
+   *Kỳ vọng:* `12 passed` (kiểm chứng đầy đủ 9 bài test nền của v1.1 cùng 3 bài test mới của v1.2 về đa phương án cùng ngày, tự nâng ưu tiên Ban Giám đốc, thông báo lỗi 503/504 thân thiện và lời chào 5 chức năng).
 
 4. **Kiểm tra AI Agent qua dòng lệnh (CLI):**
    ```powershell

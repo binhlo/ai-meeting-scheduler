@@ -2,3 +2,11 @@
 .env
 __pycache__/
 data/*.db
+*.db-shm
+*.db-wal
+
+*.db-shm
+*.db-wal
+
+*.db-shm
+*.db-wal

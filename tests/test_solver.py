@@ -1,7 +1,16 @@
 import pytest
 
+from app.agent.llm_factory import classify_llm_error_friendly
+from app.agent.nodes import (
+    _extract_selected_alt_index_fallback,
+    _mentions_vague_date,
+    chat_fallback_node,
+    resolve_effective_priority,
+    solve_schedule_node,
+)
+from app.config import DEMO_ANCHOR_DATETIME
 from app.database.repository import SchedulerRepository
-from app.solver.cpsat_scheduler import solve_schedule
+from app.solver.cpsat_scheduler import _find_same_day_alternatives, solve_schedule
 from app.solver.time_utils import hhmm_to_slot, minutes_to_slots, slot_to_hhmm
 
 
@@ -257,3 +266,138 @@ def test_time_utils_rounding_and_validation():
         minutes_to_slots(0)
     with pytest.raises(ValueError):
         minutes_to_slots(-15)
+
+
+def test_v12_multiple_same_day_alternatives_distinct_and_diverse(temp_repo):
+    """Demo v1.2: Gợi ý tối đa 3 khung giờ thay thế khác nhau trong cùng ngày, phân bổ sáng & chiều."""
+    # Trường hợp 1: INFEASIBLE sáng thứ Tư (Kịch bản 4) -> trả về 2-3 khung chiều không trùng giờ bắt đầu
+    wed = "2027-03-17"
+    wed_meetings = temp_repo.get_meetings_in_range(wed)
+    rooms = temp_repo.get_all_rooms()
+
+    res_infeasible = solve_schedule(
+        target_date=wed,
+        existing_meetings=wed_meetings,
+        rooms=rooms,
+        new_meeting_spec={
+            "title": "Họp trao đổi chiến lược",
+            "organizer_id": 1,
+            "participant_ids": [1, 3],
+            "duration_minutes": 120,
+            "priority": 4,
+            "window_start": "09:00",
+            "window_end": "11:00",
+        },
+    )
+    assert res_infeasible["status"] == "INFEASIBLE"
+    alts_wed = res_infeasible["alternatives"]
+    assert 2 <= len(alts_wed) <= 3
+    starts_wed = [a["start_time"] for a in alts_wed]
+    assert len(set(starts_wed)) == len(starts_wed)
+
+    # Trường hợp 2: Ngày thứ Năm (team Dev bận kín sáng 1h, trống chiều), loại trừ khung 14:30 đã đề xuất
+    thu = "2027-03-18"
+    thu_meetings = temp_repo.get_meetings_in_range(thu)
+    alts_thu = _find_same_day_alternatives(
+        target_date=thu,
+        existing_meetings=thu_meetings,
+        rooms=rooms,
+        new_meeting_spec={
+            "title": "Review kỹ thuật",
+            "organizer_id": 3,
+            "participant_ids": [3, 4, 5, 6, 7],
+            "duration_minutes": 60,
+            "priority": 2,
+            "require_projector": True,
+        },
+        anchor_iso=DEMO_ANCHOR_DATETIME,
+        max_alternatives=3,
+        exclude_start_slots=[hhmm_to_slot("14:30", round_up=False)],
+    )
+    assert 2 <= len(alts_thu) <= 3
+    starts_thu = [a["start_time"] for a in alts_thu]
+    assert len(set(starts_thu)) == len(starts_thu)
+    assert "2027-03-18T14:30:00" not in starts_thu
+
+    # Trường hợp 3: Ngày thứ Sáu có cả khe trống sáng (10:30-12:00) và chiều (13:30-17:30)
+    fri = "2027-03-19"
+    fri_meetings = temp_repo.get_meetings_in_range(fri)
+    alts_fri = _find_same_day_alternatives(
+        target_date=fri,
+        existing_meetings=fri_meetings,
+        rooms=rooms,
+        new_meeting_spec={
+            "title": "Review kỹ thuật cuối tuần",
+            "organizer_id": 3,
+            "participant_ids": [3, 4, 5, 6, 7],
+            "duration_minutes": 60,
+            "priority": 2,
+            "require_projector": True,
+        },
+        anchor_iso=DEMO_ANCHOR_DATETIME,
+        max_alternatives=3,
+    )
+    assert len(alts_fri) == 3
+    starts_fri = [a["start_time"] for a in alts_fri]
+    assert len(set(starts_fri)) == 3
+    has_morning = any(a["start_time"][11:16] < "12:00" for a in alts_fri)
+    has_afternoon = any(a["start_time"][11:16] >= "13:30" for a in alts_fri)
+    assert has_morning and has_afternoon
+
+
+def test_v12_executive_auto_priority_elevation(temp_repo, monkeypatch):
+    """Demo v1.2: Nếu priority=None và có Ban Giám đốc (seniority_level == 3) -> tự nâng lên 3."""
+    employees = temp_repo.get_all_employees()
+    director = next(e for e in employees if e["seniority_level"] == 3)
+    dev_member = next(e for e in employees if e["seniority_level"] == 1)
+
+    assert resolve_effective_priority(None, [director, dev_member]) == 3
+    assert resolve_effective_priority(None, [dev_member]) == 2
+    assert resolve_effective_priority(1, [director]) == 1
+    assert resolve_effective_priority(4, [dev_member]) == 4
+
+    # Kiểm chứng trực tiếp qua solve_schedule_node dùng temp_repo
+    monkeypatch.setattr("app.agent.nodes._get_repo", lambda: temp_repo)
+    out = solve_schedule_node(
+        {
+            "draft_request": {
+                "intent": "create",
+                "title": "Trao đổi lộ trình quý 2",
+                "target_date": "2027-03-19",
+                "duration_minutes": 60,
+                "priority": None,
+                "window_start": "13:30",
+                "window_end": "17:30",
+            },
+            "resolved_employees": [director, dev_member],
+            "debug_info": {},
+        }
+    )
+    assert out["pending_action"] is not None
+    assert out["pending_action"]["new_meeting"]["priority"] == 3
+    assert out["debug_info"]["effective_priority"] == 3
+
+
+def test_v12_friendly_errors_greeting_and_helpers():
+    """Demo v1.2: Kiểm chứng thông báo lỗi 503/504 thân thiện, lời chào 5 chức năng và helper."""
+    msg_503 = classify_llm_error_friendly("503 UNAVAILABLE: {'error': {'code': 503, 'status': 'UNAVAILABLE'}}")
+    assert "503" in msg_503
+    assert "{'error'" not in msg_503
+
+    msg_504 = classify_llm_error_friendly("504 DEADLINE_EXCEEDED: grpc context deadline exceeded")
+    assert "504" in msg_504
+    assert "grpc" not in msg_504.lower()
+
+    msg_unknown = classify_llm_error_friendly("google.api_core.exceptions.InternalServerError: raw trace")
+    assert "InternalServerError" not in msg_unknown
+    assert "Log kỹ thuật" in msg_unknown
+
+    greet = chat_fallback_node({})["assistant_response"]
+    for keyword in ("Đặt lịch", "Dời lịch", "#ID", "Hủy lịch", "Tra cứu", "thôi"):
+        assert keyword.lower() in greet.lower()
+
+    assert _extract_selected_alt_index_fallback("chọn khung thứ 2") == 2
+    assert _extract_selected_alt_index_fallback("lấy phương án 3 giúp tôi") == 3
+    assert _mentions_vague_date("đổi sang hôm khác đi") is True
+    assert _mentions_vague_date("xếp vào tuần sau nhé") is True
+    assert _mentions_vague_date("xếp vào thứ Ba tuần sau") is False
